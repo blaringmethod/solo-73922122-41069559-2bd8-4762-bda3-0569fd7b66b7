@@ -29,8 +29,10 @@ import {
   downloadBlob,
   exportSignsZip,
   exportSingleSignSvg,
+  exportFaultInjection,
   timestampSlug,
 } from './core/exporter';
+import { defaultFragmentLibrary, type FragmentReport } from './core/fragmentCache';
 
 export default function App() {
   const doc = useDoc();
@@ -97,13 +99,26 @@ export default function App() {
   const handleExport = useCallback(async () => {
     if (exportState.status === 'running') return;
     const snapshot = docStore.snapshot(); // ← 以点击导出时的母版+单牌改动为准
-    setExportState({ status: 'running', done: 0, total: snapshot.signs.length, phase: 'render' });
+    setExportState({
+      status: 'running',
+      done: 0,
+      total: snapshot.signs.length,
+      phase: 'render',
+      fragmentReport: null,
+    });
+    let latestReport: FragmentReport | null = null;
     try {
       const blob = await exportSignsZip(snapshot, (p) => {
         setExportState((prev) =>
           prev.status === 'running' ? { ...prev, done: p.done, total: p.total, phase: p.phase } : prev,
         );
+      }, {
+        // 成功/失败时管线都会回报本批片段统计
+        onFragmentReport: (report) => {
+          latestReport = report;
+        },
       });
+      const report = blob.fragmentReport ?? latestReport;
       downloadBlob(blob, `楼层导览牌整套SVG-${timestampSlug()}.zip`);
       setExportState({
         status: 'done',
@@ -111,6 +126,7 @@ export default function App() {
         total: snapshot.signs.length,
         phase: 'done',
         message: `已打包 ${snapshot.signs.length} 块牌的独立 SVG（ZIP 内 floor-signs/ 目录）`,
+        fragmentReport: report ?? null,
       });
     } catch (err) {
       setExportState({
@@ -119,6 +135,7 @@ export default function App() {
         total: 0,
         phase: 'done',
         message: err instanceof Error ? err.message : String(err),
+        fragmentReport: latestReport,
       });
     }
   }, [exportState.status]);
@@ -130,6 +147,11 @@ export default function App() {
       exportSignsZip,
       downloadBlob,
       model: coreModel,
+      fragmentLibrary: defaultFragmentLibrary,
+      exportFaultInjection,
+      armExportFault: (stage: 'render' | 'zip' = 'zip', times = 1) =>
+        exportFaultInjection.arm(stage, times),
+      clearExportFault: () => exportFaultInjection.clear(),
     };
   }, []);
 

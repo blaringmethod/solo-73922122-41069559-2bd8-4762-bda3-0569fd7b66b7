@@ -8,8 +8,11 @@ declare global {
   interface Window {
     __FG?: {
       docStore: { getSnapshot: () => any; commit: (d: any) => void; snapshot: () => any };
-      exportSignsZip: (doc: any, onProgress?: (p: any) => void) => Promise<Blob>;
+      exportSignsZip: (doc: any, onProgress?: (p: any) => void, options?: any) => Promise<Blob>;
       model: Record<string, any>;
+      fragmentLibrary: { retainedCount: number; lastSuccessCount: number };
+      armExportFault: (stage?: 'render' | 'zip', times?: number) => void;
+      clearExportFault: () => void;
     };
   }
 }
@@ -229,5 +232,122 @@ test.describe('整套导出', () => {
       expect(text).not.toContain(probe.marker);
       expect(text).toContain('xmlns="http://www.w3.org/2000/svg"');
     }
+  });
+});
+
+test.describe('片段复用优化：500 牌改母版 / 恢复单牌 / 失败重试', () => {
+  // 从下载的 ZIP 中按牌序号取 SVG 文本
+  async function svgByName(archive: JSZip, prefix: string): Promise<string> {
+    const file = archive.file(new RegExp(prefix));
+    expect(file, `ZIP 中缺少 ${prefix}…`).toBeTruthy();
+    return file![0].async('string');
+  }
+
+  test('首轮 17 个新片段；改母版仅 1 个新片段且私改牌保留自己的字；恢复后 0 新增；打包失败照留并可重试', async ({
+    page,
+  }) => {
+    await page.goto('/');
+    await page.locator('button', { hasText: '排满 500' }).click();
+    await expect(page.locator('.sign-row')).toHaveCount(500);
+
+    const exportViaButton = async (label: string): Promise<string> => {
+      const downloadPromise = page.waitForEvent('download', { timeout: 90_000 });
+      await page.locator('button.export-btn').click();
+      const download = await downloadPromise;
+      const zipPath = `${OUT_DIR}/frag-${label}.zip`;
+      await download.saveAs(zipPath);
+      await expect(page.getByTestId('export-done-message')).toContainText('已打包 500 块牌', {
+        timeout: 60_000,
+      });
+      return zipPath;
+    };
+
+    // —— 第一次导出：页面内片段库为空，14 个母版默认片段 + 3 个种子覆盖变体 = 17 个新片段 ——
+    const zip1 = await exportViaButton('1-first');
+    await expect(page.getByTestId('fragment-stats')).toContainText('本次新生成 17 个可见图层片段');
+    await expect(page.getByTestId('fragment-stats')).toContainText('包内同值共用 6983 处');
+    await page.screenshot({ path: `${OUT_DIR}/07-fragment-first-export.png` });
+
+    const arch1 = await JSZip.loadAsync(fs.readFileSync(zip1));
+    expect(Object.values(arch1.files).filter((f) => f.name.endsWith('.svg'))).toHaveLength(500);
+    expect(await svgByName(arch1, 'sign-001-')).toContain('1F · 大厅导览');
+
+    // —— 改母版主标题文字（只改母版，不动任何单牌覆盖）——
+    await page.locator('.mode-segmented button', { hasText: '母版预览' }).click();
+    await page.locator('.layer-row', { hasText: '主标题' }).first().click();
+    await page.locator('.property-card textarea').first().fill('导览总标题-V2实测');
+
+    // —— 第二次导出：只有变化的母版标题片段需要新生成（1 个），16 个复用最近成功库 ——
+    const zip2 = await exportViaButton('2-master-changed');
+    await expect(page.getByTestId('fragment-stats')).toContainText('本次新生成 1 个可见图层片段');
+    await expect(page.getByTestId('fragment-stats')).toContainText('复用最近成功片段 16 个');
+    await page.screenshot({ path: `${OUT_DIR}/08-fragment-after-master-change.png` });
+
+    const arch2 = await JSZip.loadAsync(fs.readFileSync(zip2));
+    expect(Object.values(arch2.files).filter((f) => f.name.endsWith('.svg'))).toHaveLength(500);
+    // 未私改标题的 004 跟随母版新字
+    expect(await svgByName(arch2, 'sign-004-')).toContain('导览总标题-V2实测');
+    // 单独改过文字的 001 仍用自己的字，绝不被母版新字替换
+    const s001AfterMaster = await svgByName(arch2, 'sign-001-');
+    expect(s001AfterMaster).toContain('1F · 大厅导览');
+    expect(s001AfterMaster).not.toContain('导览总标题-V2实测');
+    // 003 的文字 + 金色填充覆盖保持
+    const s003 = await svgByName(arch2, 'sign-003-');
+    expect(s003).toContain('3F · 餐饮导览');
+    expect(s003).toContain('fill="#FFD98A"');
+
+    // —— 把 001 的「文字内容」逐项恢复为母版当前值 ——
+    await page.locator('.sign-row', { hasText: '001 · 一层大厅' }).click();
+    const titleGroup = page.locator('.change-group', { hasText: '主标题' });
+    await expect(titleGroup).toBeVisible();
+    await titleGroup
+      .locator('.change-item', { hasText: '文字内容' })
+      .getByRole('button', { name: /恢复/ })
+      .click();
+    await expect(page.locator('.stage-svg')).toContainText('导览总标题-V2实测');
+
+    // —— 第三次导出：001 标题与母版新值同键，全部 16 个片段都可复用 → 新生成 0 ——
+    const zip3 = await exportViaButton('3-restored-to-master');
+    await expect(page.getByTestId('fragment-stats')).toContainText('本次新生成 0 个可见图层片段');
+    await expect(page.getByTestId('fragment-stats')).toContainText('复用最近成功片段 16 个');
+    await expect(page.getByTestId('fragment-stats')).toContainText('包内同值共用 6984 处');
+    await page.screenshot({ path: `${OUT_DIR}/09-fragment-zero-new-after-restore.png` });
+
+    const arch3 = await JSZip.loadAsync(fs.readFileSync(zip3));
+    const s001Restored = await svgByName(arch3, 'sign-001-');
+    expect(s001Restored).toContain('导览总标题-V2实测');
+    expect(s001Restored).not.toContain('1F · 大厅导览');
+
+    // —— 武装一次 ZIP 阶段故障，点真实导出按钮：失败提示 + 本批 16 个片段照留 ——
+    await page.evaluate(() => (window as any).__FG.armExportFault('zip'));
+    await page.locator('button.export-btn').click();
+    await expect(page.getByTestId('export-error-result')).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId('export-error-result')).toContainText('模拟 ZIP 打包失败');
+    await expect(page.getByTestId('fragment-retained')).toContainText('本批 16 个片段已照留');
+    const libState = await page.evaluate(() => {
+      const lib = (window as any).__FG.fragmentLibrary;
+      return { retained: lib.retainedCount, lastSuccess: lib.lastSuccessCount };
+    });
+    expect(libState.retained).toBe(16); // 失败批次片段仍在保留库
+    expect(libState.lastSuccess).toBe(16); // 最近成功库仍是第三次成功的批次，未被失败替换
+    await page.screenshot({ path: `${OUT_DIR}/10-export-failure-fragments-retained.png` });
+
+    // —— 重试（故障只武装一次，已被消耗）：成功，0 新片段，ZIP 完整可开 ——
+    const zip4 = await exportViaButton('4-retry-after-failure');
+    await expect(page.getByTestId('fragment-stats')).toContainText('本次新生成 0 个可见图层片段');
+    await expect(page.getByTestId('fragment-stats')).toContainText('复用最近成功片段 16 个');
+    await page.screenshot({ path: `${OUT_DIR}/11-export-retry-success.png` });
+
+    const arch4 = await JSZip.loadAsync(fs.readFileSync(zip4));
+    const svgs4 = Object.values(arch4.files).filter((f) => f.name.endsWith('.svg'));
+    expect(svgs4).toHaveLength(500);
+    for (const f of svgs4) {
+      const text = await f.async('string');
+      expect(text).toContain('xmlns="http://www.w3.org/2000/svg"');
+      expect(text.trimEnd().endsWith('</svg>')).toBe(true);
+    }
+    expect(await svgByName(arch4, 'sign-001-')).toContain('导览总标题-V2实测');
+    // 从未单独改过的第 500 块始终跟随母版当前文字（这里是改后的标题）
+    expect(await svgByName(arch4, 'sign-500-')).toContain('导览总标题-V2实测');
   });
 });

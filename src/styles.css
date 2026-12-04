@@ -138,6 +138,42 @@ textarea:focus-visible {
 .export-idle {
   color: var(--muted);
 }
+.export-result {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 0;
+}
+.fragment-stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 4px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+.fragment-stats strong {
+  color: var(--navy-700);
+  font-size: 13px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+.fragment-stats .fragment-new-count {
+  color: #b07d12;
+}
+.fragment-stats-hint {
+  color: #93a3bb;
+}
+.fragment-stats-retained {
+  color: #9a6a12;
+}
+@media (max-width: 1280px) {
+  .export-status {
+    max-width: 380px;
+  }
+}
 .progress-track {
   width: 150px;
   height: 7px;

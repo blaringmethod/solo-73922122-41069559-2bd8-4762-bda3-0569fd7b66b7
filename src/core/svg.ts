@@ -136,12 +136,30 @@ export function renderSignSvg(doc: RenderTarget, sign: Sign): string {
   return renderDocument(doc, sign);
 }
 
-function renderDocument(doc: RenderTarget, sign: Sign | undefined): string {
+/**
+ * 用外部提供的「图层片段取用器」渲染某块牌。
+ * 导出管线把 FragmentBatch.acquire 传进来：相同生效值直接拿回共享片段，
+ * 只有真正未命中时才会走到 renderLayerSvg（在 FragmentBatch 内部）。
+ * provider 对不可见层返回 ''，与 renderLayerSvg 的隐藏语义一致。
+ */
+export function renderSignSvgWithFragmentProvider(
+  doc: RenderTarget,
+  sign: Sign,
+  acquireFragment: (layer: MasterLayer) => string,
+): string {
+  return renderDocument(doc, sign, acquireFragment);
+}
+
+function renderDocument(
+  doc: RenderTarget,
+  sign: Sign | undefined,
+  renderOneLayer: (layer: MasterLayer) => string = renderLayerSvg,
+): string {
   const { width, height } = doc.canvas;
   const body = doc.layers
     .map((master) => {
       const effective = sign ? resolveLayer(master, sign.overrides[master.id]) : master;
-      return renderLayerSvg(effective);
+      return renderOneLayer(effective);
     })
     .filter((s) => s.length > 0)
     .join('\n  ');
